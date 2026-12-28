@@ -1,112 +1,22 @@
-"""Прогнозирую изменение цены по ленте сделок и обновлениям стакана.
+"""На учебных данных я заметила, что после серии покупок цена иногда падала.
+Поэтому помимо объёма сделок я учитывала ширину спреда, размеры заявок
+и то, как часто их снимали и заменяли. На 48 днях train (ветка random)
+я обучила четыре сети GRU. Три прогнозируют изменение середины спреда
+с t+1 до t+21, четвёртая оценивает, какие сделки будут преобладать
+в ближайшие секунды — крупные покупки или продажи.
 
-В train перед скачками меняются объёмы встречных заявок и ширина спреда.
-При одинаковом перевесе покупок цена может и расти, и падать. Поэтому
-для каждой бумаги сохраняю последовательность наблюдений в состояниях
-четырёх рекуррентных сетей GRU. Первая видит поток сделок и котировок,
-вторая также учитывает изменение цен и снятие заявок, третья добавляет
-показатели активности по всему рынку. Все сети обучены на 48 днях train,
-ветка random. Первые три оценивают изменение логарифма середины спреда
-с t+1 по t+21, поскольку исполнение возможно только со следующего шага.
-Сравниваю прогноз для фактического потока с прогнозом для зеркального
-потока и усредняю их разность с коэффициентом 1/2 по трём сетям.
+Для покупки по сигналу из стакана я выбрала порог в 17 базисных пунктов.
+После вычета спреда и двух комиссий по 0,05% должно остаться хотя бы
+3 базисных пункта. Отдельно бот сравнивает отчёты компаний с прогнозами
+и ищет разрывы между ценами продавцов. Если выгодной сделки нет, он ждёт.
+Когда сигнал ослабевает, бот прекращает покупки и ищет момент для продажи.
 
-Четвёртая сеть оценивает вероятности перевеса крупных покупок,
-равновесия и перевеса продаж на отметке 920 мс между t+2 и t+21.
-Разность вероятностей покупок и продаж умножаю на 80 б.п. и усредняю
-с прогнозом цены. Масштаб соответствует характерному размеру скачка
-на учебной ленте.
-
-Перед крупной сделкой объёмы и спреды иногда меняются за несколько
-секунд. Проверяю каждую из последних 24 секунд как возможное начало
-такого эпизода. Для каждой считаю восемь вариантов поведения потока
-в обе стороны. Резкие сделки, обычные сделки и маленькие лимитные
-заявки дают разные признаки. Учитываю также вариант спокойного рынка.
-Веса всех вариантов нормирую экспонентой. Для каждого варианта при
-обучении оценивал сдвиг цены и вероятности крупной покупки или продажи.
-
-При замене котировок беру обычный спред из истории снятой заявки.
-Связываю снятие с постановкой по бумаге и моменту. Использую равенство
-публичных идентификаторов заявок только для поиска их истории. При
-разрыве цепочки снова накапливаю наблюдения. При одинаковом спреде
-больших заявок направление движения может отличаться в зависимости
-от того, какой спред у этой цепочки был раньше.
-
-Усредняю прогнозы моделей эпизодов. На них приходится 40% оценки,
-остальное дают четыре GRU. Затем учитываю объём котировки. Состояния
-GRU храню в JSON как целые числа с теми же битами, что и у float32.
-Для истории эпизодов округляю вклад секунды до четырёх знаков.
-
-
-При снятии котировки восстанавливаю её прошлый размер и оцениваю,
-насколько широким обычно бывает спред в этой цепочке замен. Учитываю,
-не помешала ли встречная заявка выставить цену ближе к середине.
-Важна история объёмов за восемь секунд. В учебной ленте после нескольких
-крупных пар подряд до следующей большой сделки часто остаётся меньше
-времени, чем в начале такой серии. Связи заявок приблизительны.
-
-По обучающим записям величина движения при одинаковом прогнозе
-зависела от объёма недавних котировок. Особо малый объём нередко
-сопровождал ложный сигнал. Делить размер новой котировки на типичный
-для её ликвидности удобно для сравнения разных бумаг. Для крайних
-диапазонов помню время наблюдения 12–16 секунд, сбрасываю его после
-крупной серии. Перед выбором заявки усиливаю или ослабляю прогноз
-в зависимости от диапазона.
-
-Для уточнения момента покупки оцениваю каждую новую котировку.
-По её объёму, ширине, истории замен и положению в стакане оцениваю,
-близка ли крупная сделка и как часто цена идёт по потоку заявок.
-На учебных лентах в одном случае преобладающие покупки продолжались
-ростом, в другом за ними следовало падение. Ширина котировок помогала
-различать эти случаи. Текущие оценки появляются только после наблюдения
-сообщения. Вторая ступень училась на прогнозах с исключением целых дней.
-
-По последним 30 секундам сравниваю 15 вариантов начала активности.
-В каждом считаю вероятности крупной покупки и продажи на нескольких
-горизонтах. Первое возможное исполнение на шаге t+1 происходит после
-его рыночных событий. Поэтому основную оценку движения к t+21 считаю
-по событиям, которые ещё можно успеть захватить.
-
-После прогрева вес оценки движения по длительности в общем прогнозе
-составляет 35%. Остальную часть даёт предыдущая оценка.
-
-Для переноса прогнозов между шагами храню округлённые вклады моделей
-эпизода в компактных строках. Кодирование обратимо, точность сохраняется.
-
-Вход по потоку рассматриваю от 17 базисных пунктов итоговой оценки.
-Оставляю запас на спред и обе комиссии, ограничиваю цену и объём.
-При прогнозе от 25 пунктов могу продолжать набор до 22 секунд.
-Когда преимущество исчезает, прекращаю набор и готовлю выход.
-
-В ленте часто встречаются крупные одновременные сделки на отметке 920 мс.
-После них прекращаю набор позиции по прогнозу. Когда цена покупателя
-ещё не успела обновиться после очень большой покупки, могу подождать
-до 12 секунд. Проверяю также разрывы между ценами продавцов. Например,
-на шаге 1098 в train-01 по S04 после покупки ста лотов ещё видны 24 лота
-по 9338 тиков. На следующем шаге такая цена ещё доступна.
-
-Перед продажей проверяю спред. После скачка или нашей предыдущей продажи
-в стакане могут остаться покупатели только по старой низкой цене. Даю
-им до 12 секунд на обновление котировок. При сильном сигнале вниз или
-в последние 20 секунд эту паузу пропускаю.
-
-Для отчётов сравниваю факт с прогнозом. Отмены и просрочки беру
-с обратным знаком. Для данных конкурента разворачиваю знак ещё раз.
-Слухи без количественного подтверждения пропускаю.
-
-Выбираю одну команду по ожидаемому выигрышу в деньгах.
-Если другие сигналы не требуют срочного освобождения денег, снижаю
-приоритет обычной продажи по сравнению с новыми покупками.
-Если средств не хватает на несколько покупок, для каждой продажи
-оцениваю лучший вход, который можно профинансировать. Не прибавляю
-выгоду от разных покупок одновременно. Сохраняю приоритет срочного
-выхода. Чем больше заявок нужно на ликвидацию, тем раньше прекращаю
-набор. Для закрытия закладываю два шага на заявку и минимум 20 секунд.
-Могу сократить менее перспективную позицию, учитывая недостающую
-сумму и доступный объём покупателей.
-Для обычного выхода ограничиваю проскальзывание с учётом ликвидности.
-Если прогноз ещё положителен, могу отложить выход до шести секунд.
-В конце сессии прекращаю покупки и распродаю остаток по частям.
+В train-01 на шаге 1098 по S04 купили 100 лотов. В стакане осталось
+24 лота по 9 338 тиков, а следующая цена продажи была 9 415. Заявка
+могла дойти до биржи только на шаге 1099, поэтому я проверила и его.
+Цена 9 338 сохранилась. На случай, если за секунду дешёвые лоты разберут,
+бот ставит лимит 9 338 тиков. Тогда он не купит дороже, а биржа сразу
+снимет неисполненный остаток заявки IOC.
 """
 
 import re
@@ -133,7 +43,6 @@ def init(meta):
         duration=meta["duration_s"],
         mid=[z["open_ticks"] for z in specs],
         hidden=[],
-        # Expiration steps for recent size ranges of synchronized or large quotes.
         pressure=[[0] * 6 for _ in symbols],
         market=[0.0] * 4,
         last=-1,
@@ -151,7 +60,6 @@ def _observe(obs, st):
     idx = {s: i for i, s in enumerate(symbols)}
     shock = [0] * len(idx)
     volume = [0] * len(idx)
-    # Combine adjacent fills and quote replacements with the same timestamp.
     events = []
     previous = None
     for e in obs["book_events"]:
@@ -192,7 +100,6 @@ def _observe(obs, st):
             event[16 if side==9 else 17] = oid
             event[side+2] = e.get("price_kopecks",0) // st["tick"][i]
 
-    # Signed features occupy the first 12 columns, the rest are invariant.
     rows = np.zeros((len(idx), 55), dtype=np.float32)
     t = obs["step"]
     st["tape"] = (events, st["mid"].copy())
@@ -307,7 +214,6 @@ def _observe(obs, st):
             spread >= 2.5,
             min(abs(move), 5),
         )
-    # Smooth activity and quote widths across the whole market.
     stats = (
         (float(rows[:, 12].mean()) - 0.80) * 4,
         (float((rows[:, 15] + rows[:, 16]).mean()) - 0.60) * 5,
@@ -322,7 +228,6 @@ _SIGNED = (6, 12, 13)
 
 
 def _inputs(rows):
-    # Three views. Order flow only, then prices and cancellations, then market context.
     flow = np.concatenate([rows[..., :6], rows[..., 12:35]], axis=-1)
     book = rows[..., :50]
     pressure = rows[..., :1] + rows[..., 3:4]
@@ -346,7 +251,6 @@ def _classic(rows, st):
     new = []
     inputs = _inputs(rows)
     for j, (w, r, b, c, projection) in enumerate(_NETS):
-        # The flow classifier uses the same market context as the third GRU.
         view = min(j, 2)
         x = inputs[view]
         width = r.shape[0]
@@ -362,7 +266,6 @@ def _classic(rows, st):
         reset, keep = np.split(1 / (1 + np.exp(-(gates + prev))), 2, axis=1)
         candidate = np.tanh(proposal + reset * memory)
         h = candidate + keep * (h - candidate)
-        # Preserve the exact float32 values as 32-bit integers in compact JSON.
         new.append(h.view(np.int32).tolist())
         if j < 3:
             total += (h[:n] - h[n:]) @ projection
@@ -370,7 +273,6 @@ def _classic(rows, st):
             logits = h @ projection + _FLOW_BIAS
             prob = np.exp(logits - logits.max(axis=1, keepdims=True))
             prob /= prob.sum(axis=1, keepdims=True)
-            # Reverse class order for the reflected sequence (sell, neutral, buy).
             forecast = (prob[:n] + prob[n:, ::-1]) * 0.5
     st["hidden"] = new
     prices = (total * (40 / 3)).tolist()
@@ -378,13 +280,7 @@ def _classic(rows, st):
     return [(price + move) / 2 for price, move in zip(prices, flow)]
 
 
-
-
-
 def _tier_replace(state, removed, added, size, bp, bq, ap, aq):
-    # state is a dict keyed by live book_order_id. Both ID lists are in tape order.
-    # Run once per (symbol, sim_at), including cancel-only groups. Separately
-    # state.pop(id, None) on terminal TRADE, including fills stamped .000Z.
     n, ema = 0, 0.0
     for key in removed:
         prior = state.pop(key, None)
@@ -398,11 +294,9 @@ def _tier_replace(state, removed, added, size, bp, bq, ap, aq):
         threshold, shift, cap = 7.7, 4, 20
     else:
         threshold, shift, cap = 18.5, 10, 50
-    # Features for this message use history strictly before the current quote.
     slow = n >= 2 and ema >= threshold
     corrected = max(1, gap - shift) if slow and paired else gap
     result = (n, ema, slow, corrected)
-    # Ignore collisions of multiple quote messages at the same timestamp.
     if len(added) <= 2:
         if paired and 0.73 * size <= bq <= 1.27 * size and 0 < gap <= cap:
             ema = round(ema + (gap - ema) * max(0.12, 1 / (n + 1)), 4)
@@ -460,7 +354,6 @@ def _tier_signals(messages, st):
         cache.pop(oid, None)
     return out
 
-# Positive values in the first block flip under reflection of bids and asks.
 _CONTEXT_SIGNED = 17
 _CONTEXT_DIM = 98
 
@@ -607,8 +500,6 @@ def _quote_mark(step, now, i, q, added, removed, book, logit, wait, prev, st):
 
 
 def _tracks(step, events, st):
-    # Positive stored prices denote bids, negative prices denote asks. An ID is
-    # only a dictionary key. No inference depends on how IDs are formatted.
     symbols = st["symbols"]
     idx = {s: i for i, s in enumerate(symbols)}
     orders = st.setdefault("streams", [{} for _ in symbols])
@@ -645,8 +536,6 @@ def _tracks(step, events, st):
                 if not e.get("remaining_lots", 0):
                     book.pop(key, None)
 
-        # Do not activate from the auction, historical agent orders or
-        # overlapping announcements at the same timestamp.
         silent = stamp.endswith(".000Z") or len(added) > 2
         if not silent and stamp.endswith(".920Z") and abs(crossed) >= 10:
             windows[i].clear()
@@ -745,8 +634,6 @@ def _tracks(step, events, st):
                     low and excess >= 1.75,
                     low and excess <= 1.25,
                 )
-                # A normal-sized, unconstrained tight pair gives strong evidence
-                # for a normally narrow spread. A wide pair can also be clipped.
                 if 0.73 <= r <= 1.27 and 0 < gap <= 5 * width + shift:
                     if gap < width + shift * 0.65:
                         logit -= 4
@@ -773,10 +660,6 @@ def _phase_forecasts(rows, st):
     return np.mean(forecasts, axis=0)
 
 
-
-
-# Each 24-bit signed integer needs four printable six-bit digits. All digits
-# are safe in JSON without escaping. Only in-memory numeric data is encoded.
 _DIGITS = np.frombuffer(
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", np.uint8
 )
@@ -786,8 +669,6 @@ _SHIFT = np.asarray([18, 12, 6, 0], np.int32)
 
 
 def _save_frame(values):
-    # Keep unusually large numbers exactly, even if a future book produces
-    # a value outside the compact range. Never clip a model prediction.
     if values.min() < -8388608 or values.max() > 8388607:
         return values.tolist()
     x = values.astype(np.int32).reshape(-1, 1) + 8388608
@@ -843,7 +724,6 @@ def _scores(rows, st):
 
 
 def _adjust_score(score, expirations, t):
-    # Larger recent offers and bids take precedence over small quotes.
     tiny, low, medium, high, large, huge = expirations
     if huge > t:
         return score * 1.15
@@ -861,7 +741,6 @@ def _adjust_score(score, expirations, t):
 
 
 def _surprise(text):
-    # The last two percentages are weekly actual/forecast. Earlier text can be noise.
     text = text.lower().replace("ё", "е")
     fields = list(re.finditer(r"(\d+)\s*%", text))
     if len(fields) < 2:
@@ -870,7 +749,6 @@ def _surprise(text):
     prefix = text[: a.start()]
     pair = text[max(0, a.start() - 115) : b.end()]
     first, second = int(a[1]), int(b[1])
-    # Find the role of the *second* number, independent of the order of phrases.
     between = text[a.end() : b.start()]
     if re.search("ждали|по прогнозу|в план заложили", between):
         diff = first - second
@@ -912,15 +790,12 @@ def _order(s, side, n, p):
     return dict(type="PLACE", symbol=s, side=side, qty_lots=int(n), price_ticks=int(p), tif="IOC")
 
 
-
-
 _LOOKBACK = 30
 _DURATIONS = (1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24)
 _POLAR = 9
 
 
 def _profile_counts(rows, tracks, q, preds):
-    """Integer history only. q can be a whole tape or the current step."""
     out = np.zeros((*rows.shape[:-1], 26), dtype=np.int32)
     if len(q):
         idx = (q[:, 0], q[:, 1]) if rows.ndim == 3 else (q[:, 1],)
@@ -958,7 +833,6 @@ def _profile_counts(rows, tracks, q, preds):
 
 
 def _profile_features(history, size, current, spread):
-    """Time is the first axis, newest first. Include the six previous seconds."""
     d = np.asarray(_DURATIONS) - 1
     age = (d + 1).astype("f")[:, None]
     size = np.asarray(size, dtype="f")
@@ -1006,7 +880,6 @@ def _profile_features(history, size, current, spread):
         np.where(history[..., 0] > 0, history[..., 0], 1e5), axis=0
     )
     hi = np.maximum.accumulate(history[..., 1], axis=0)
-    # Approximate intersection of feasible common quantity multipliers.
     high_scale = np.where(n > 0, (lo[d] + 0.5) / (size * 0.75), 1)
     low_scale = np.where(n > 0, (hi[d] - 0.5) / (size * 1.25), 1)
     old_gap = np.where(
@@ -1023,7 +896,6 @@ def _profile_features(history, size, current, spread):
     orientation = same / (32 * denom)
     before = old[..., 6] / (32 * np.sqrt(1 + outer))
     slope = pos / (32 * base) - old[..., 10] / (32 * (outer + 1))
-    # Keep the first nine columns odd under a buy/sell reversal.
     stats = (
         pressure,
         trades / np.sqrt(nt + 1),
@@ -1089,7 +961,6 @@ def _profile_features(history, size, current, spread):
     return x.clip(-6, 6).astype("f")
 
 
-
 def _quote_features(quotes, market):
     (
         _step,
@@ -1118,7 +989,6 @@ def _quote_features(quotes, market):
         better_ask,
     ) = quotes.T
     slow = logit >= 2
-    # In a slower stream, typical quotes are wider by 4, 4 or 10 ticks.
     offset = np.where(width == 10, 10.0, 4.0).astype(np.float32) * slow
     bound = bound_bid + bound_ask
     lock = bound_bid - bound_ask
@@ -1188,8 +1058,6 @@ def _quote_outputs(x, net):
 
 
 def _curve_from_output(y, spread, prior):
-    # Axes are sample, possible duration, orientation, output field. A constant
-    # zero logit represents absence of a shock. A t+1 shock cannot be captured.
     logits = y[..., :7] + prior[None, :, None, :]
     maximum = np.maximum(0, logits.max(axis=(1, 2, 3), keepdims=True))
     mass = np.exp(logits - maximum)
@@ -1840,13 +1708,10 @@ np.fromstring("""
 
 
 def _thin_bid(z, t, held, bid, ask, width):
-    # Track the peak bid only while holding this position. A missing ask
-    # calls for a comparison against earlier bids instead of the spread.
     if not held:
         z.update(peak=0, wide=-1)
         return False
     if not bid:
-        # A missing bid is not a recovery. Keep the original deadline.
         return False
     peak = z.get("peak", 0)
     if ask:
@@ -1884,7 +1749,6 @@ def act(obs, state):
         (pf["free_positions"][s] + st["lot"][i] - 1) // st["lot"][i]
         for i, s in enumerate(st["symbols"])
     )
-    # Latch the two cutoffs. A partial exit must not restart buying.
     close_window = max(20, 2 * batches)
     st["stop_buy"] = st.get("stop_buy", False) or left <= close_window + 7
     closing = st["closing"] = st.get("closing", False) or left <= close_window
@@ -1912,7 +1776,6 @@ def act(obs, state):
         if not held or delta > 0:
             z["urgent_until"] = 0
         if delta < 0:
-            # The report is visible once but exiting may take several orders.
             z.update(kind="", next=t + 14, end=t, urgent_until=t + 14)
         elif delta > 0 and ask:
             z.update(
@@ -1939,7 +1802,6 @@ def act(obs, state):
                     kind="late", start=t, end=t + 12, next=t + 16, ref=ask, target=prev * 1.004
                 )
         elif shock[i] >= 10 and z["kind"] == "report":
-            # Avoid chasing a resolved report, give the book time to refill.
             z.update(kind="drift", end=t + 12, next=t + 16)
         elif event and (shock[i] < 0 or z["kind"] != "gap"):
             z.update(kind="", end=t, next=t + 9)
@@ -1996,7 +1858,6 @@ def act(obs, state):
                     waiting.append((*sale, max(-15.0, score)))
                 else:
                     liquidate.append((*sale, urgent, t - z["end"], score, raw_cost))
-        # Late and drift signals only justify holding an existing position.
         if not active or z["kind"] in ("late", "drift"):
             continue
         if not ask or not bid or st["stop_buy"] or not lo <= ask <= hi:
@@ -2042,7 +1903,6 @@ def act(obs, state):
         else:
             if signal >= 8 and not urgent and not rotate and overdue < 6:
                 continue
-            # Keep exit urgency even when a small sale is enough to fund an entry.
             priority = 12 if urgent else (2 if not blocked else 8)
             unlock = 0
             for edge, shortfall in blocked:
@@ -2067,7 +1927,6 @@ def act(obs, state):
     return action, st
 
 
-# GRU parameters, price projections and three logits for the 20-second flow forecast.
 _FLOW_BIAS = np.fromstring("""
 -0.099508673 0.132283345 -0.0679877326
 """, sep=" ", dtype=np.float32).reshape((3,))
